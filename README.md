@@ -6,7 +6,9 @@ Package for visualizing Martini coarse-grained molecular dynmaics simulations wi
 
 ## Installation
 ```bash
-git clone  
+git clone https://github.com/schwinns/martiniblend.git
+cd martiniblend
+pip install .
 ```
 
 ## Basic Usage
