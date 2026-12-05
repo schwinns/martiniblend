@@ -4,16 +4,25 @@ from bpy.props import (
     BoolProperty, CollectionProperty, EnumProperty,
     FloatProperty, FloatVectorProperty, IntProperty, StringProperty,
 )
-from .engine import SESSION, apply_selection_layers, create_martini_material
+from .engine import (
+    SESSION,
+    apply_selection_layers,
+    create_martini_material,
+    get_gn_socket_id,
+    sync_geometry_nodes,
+    update_frame_coordinates,
+    update_martini_radii,
+)
 from .isosurface import create_or_update_isosurface
-from .pbc import apply_pbc_to_current_frame, register_pbc_handler, unregister_pbc_handler
-from .render_modes import sync_render_and_slice
 from .scene import configure_cycles, frame_object
 
 
 def _update_layers(self, context):
     apply_selection_layers(context.scene)
-    sync_render_and_slice(context.scene)
+
+
+def _update_force_field(self, context):
+    update_martini_radii(context.scene)
 
 
 def _update_step(self, context):
@@ -21,11 +30,11 @@ def _update_step(self, context):
     if u is not None:
         step = max(1, self.traj_step)
         context.scene.frame_end = max(1, (len(u.trajectory) + step - 1) // step)
-    apply_pbc_to_current_frame(context.scene)
+    update_frame_coordinates(context.scene)
 
 
 def _update_render_or_slice(self, context):
-    sync_render_and_slice(context.scene)
+    sync_geometry_nodes(context.scene)
 
 
 def _update_slice_plane(self, context):
@@ -36,11 +45,11 @@ def _update_slice_plane(self, context):
     }
     if self.slice_plane in presets:
         self.slice_normal = presets[self.slice_plane]
-    sync_render_and_slice(context.scene)
+    sync_geometry_nodes(context.scene)
 
 
 def _update_pbc(self, context):
-    apply_pbc_to_current_frame(context.scene)
+    update_frame_coordinates(context.scene)
 
 
 class MartiniSelectionItem(bpy.types.PropertyGroup):
@@ -67,23 +76,23 @@ class MartiniSettings(bpy.types.PropertyGroup):
         default="MATTE",
     )
     force_field: EnumProperty(
-        name="Force Field",
-        description="Martini bead radius table for Points mode and Isosurfaces",
+        name="Martini Radii",
+        description="Martini bead radius table applied to Spheres, Points, and Isosurfaces",
         items=[
             ("martini3", "Martini 3", "R=2.64 A, S=2.30 A, T=1.91 A"),
             ("martini2", "Martini 2", "R=2.64 A, S=2.41 A"),
         ],
         default="martini3",
-        update=_update_render_or_slice,
+        update=_update_force_field,
     )
 
     # --- Render Mode ---
     render_mode: EnumProperty(
         name="Render Mode",
-        description="Switch between full sphere geometry and fast native point primitives",
+        description="Switch between instanced Spheres + Bonds and fast native Blender Points",
         items=[
-            ("SPHERES", "Spheres", "Full sphere and bond geometry (MartiniViz)"),
-            ("POINTS", "Points", "Fast native Blender point primitives"),
+            ("SPHERES", "Spheres", "Instanced icospheres with Martini bead sizes and bond cylinders"),
+            ("POINTS", "Points", "Fast native Blender point primitives with Martini bead sizes"),
         ],
         default="SPHERES",
         update=_update_render_or_slice,
@@ -122,20 +131,21 @@ class MartiniSettings(bpy.types.PropertyGroup):
         update=_update_render_or_slice,
     )
     slice_distance: FloatProperty(
-        name="Distance",
-        description="Distance along the normalized plane normal vector",
+        name="Distance (A)",
+        description="Plane offset in Angstroms along the normalized plane normal",
         default=0.0,
-        soft_min=-100.0,
-        soft_max=100.0,
-        step=10,
+        soft_min=-200.0,
+        soft_max=200.0,
+        step=50,
         update=_update_render_or_slice,
     )
     slice_thickness: FloatProperty(
-        name="Slab Thickness",
-        description="0 = half-space cut; >0 = keep a slab of this thickness centered at Distance",
+        name="Slab Thickness (A)",
+        description="0 = half-space cut; >0 = keep a slab of this thickness in Angstroms",
         default=0.0,
         min=0.0,
-        soft_max=50.0,
+        soft_max=200.0,
+        step=50,
         update=_update_render_or_slice,
     )
     slice_invert: BoolProperty(
@@ -180,7 +190,7 @@ class MartiniSettings(bpy.types.PropertyGroup):
     )
     iso_voxel_size: FloatProperty(
         name="Voxel Size (A)",
-        description="Grid spacing in Angstroms (smaller = higher resolution mesh)",
+        description="Grid spacing in Angstroms (smaller = finer mesh)",
         default=1.5,
         min=0.25,
         soft_max=5.0,
@@ -221,7 +231,6 @@ class MARTINI_OT_AddSelection(bpy.types.Operator):
         item.name = f"Selection {len(s.selections)}"
         s.active_index = len(s.selections) - 1
         apply_selection_layers(context.scene)
-        sync_render_and_slice(context.scene)
         return {"FINISHED"}
 
 
@@ -235,7 +244,6 @@ class MARTINI_OT_RemoveSelection(bpy.types.Operator):
             s.selections.remove(s.active_index)
             s.active_index = max(0, s.active_index - 1)
             apply_selection_layers(context.scene)
-            sync_render_and_slice(context.scene)
         return {"FINISHED"}
 
 
@@ -246,7 +254,6 @@ class MARTINI_OT_ApplyMaterial(bpy.types.Operator):
     def execute(self, context):
         preset = context.scene.martini_settings.material_preset
         create_martini_material("Martini_Default", preset=preset)
-        sync_render_and_slice(context.scene)
         return {"FINISHED"}
 
 
@@ -272,7 +279,6 @@ class MARTINI_OT_CreateIsosurface(bpy.types.Operator):
                 voxel_size=s.iso_voxel_size,
                 probe_radius=s.iso_probe_radius,
                 smooth_sigma=s.iso_smooth_sigma,
-                force_field=s.force_field,
             )
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
@@ -323,7 +329,7 @@ class MARTINI_PT_MainPanel(bpy.types.Panel):
         row.operator("martini.add_selection", icon="ADD")
         row.operator("martini.remove_selection", icon="REMOVE")
 
-        for i, item in enumerate(s.selections):
+        for item in s.selections:
             sub = box.box()
             row = sub.row()
             row.prop(item, "enabled", text="")
@@ -339,7 +345,7 @@ class MARTINI_PT_MainPanel(bpy.types.Panel):
             iso_op.selection_override = item.query
             iso_op.name_override = f"Iso_{item.name}"
 
-        # --- Render Mode & Appearance ---
+        # --- Render Mode, Radii, Materials, Camera & Lights ---
         box = layout.box()
         box.label(text="Appearance & Render Mode")
         box.prop(s, "render_mode", expand=True)
@@ -351,9 +357,15 @@ class MARTINI_PT_MainPanel(bpy.types.Panel):
         row.prop(s, "material_preset", text="")
         row.operator("martini.apply_material", text="Apply")
 
-        obj = bpy.data.objects.get(SESSION.get("object_name", ""))
+        obj = bpy.data.objects.get(SESSION["object_name"])
         if s.render_mode == "SPHERES" and obj and "MartiniViz" in obj.modifiers:
-            box.prop(obj.modifiers["MartiniViz"], '["Socket_1"]', text="Bond Radius")
+            mod = obj.modifiers["MartiniViz"]
+            bond_id = get_gn_socket_id(mod, "Bond Radius")
+            if bond_id:
+                box.prop(mod, f'["{bond_id}"]', text="Bond Radius")
+            subdiv_id = get_gn_socket_id(mod, "Sphere Subdivisions")
+            if subdiv_id:
+                box.prop(mod, f'["{subdiv_id}"]', text="Sphere Subdivisions")
 
         box.operator("martini.frame_camera", icon="CAMERA_DATA")
         if context.scene.camera:
@@ -426,11 +438,9 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.martini_settings = bpy.props.PointerProperty(type=MartiniSettings)
-    register_pbc_handler()
 
 
 def unregister():
-    unregister_pbc_handler()
     if hasattr(bpy.types.Scene, "martini_settings"):
         del bpy.types.Scene.martini_settings
     for cls in reversed(CLASSES):

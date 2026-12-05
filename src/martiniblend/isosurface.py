@@ -4,9 +4,8 @@ from __future__ import annotations
 import bpy
 import numpy as np
 
-from .engine import SESSION
-from .radii import get_martini_radii
-from .render_modes import ensure_mesh_slice_modifier, get_coord_scale, sync_render_and_slice
+from .engine import SESSION, ensure_mesh_slice_modifier, sync_geometry_nodes
+from .martini import ANGSTROM_TO_BLENDER
 
 
 def compute_sphere_isosurface(
@@ -41,7 +40,7 @@ def compute_sphere_isosurface(
     background = np.float32(max_r + 4.0 * voxel_size)
     sdf = np.full(tuple(shape), background, dtype=np.float32)
 
-    # Local-bbox accumulation per sphere
+    # Local-bounding-box evaluation per Martini sphere
     for pos, r in zip(positions, eff_radii):
         r_cut = float(r) + 3.0 * float(voxel_size)
         lo = np.maximum(np.floor((pos - r_cut - origin) / voxel_size).astype(int), 0)
@@ -76,19 +75,47 @@ def compute_sphere_isosurface(
     return verts, faces
 
 
-def _get_selected_positions_angstrom(universe, ag, coord_scale: float) -> np.ndarray:
-    """Read current-frame Blender mesh positions (preserving centering & PBC) in Angstroms."""
-    bead_obj = bpy.data.objects.get(SESSION.get("object_name", ""))
-    if (
-        bead_obj is not None
-        and bead_obj.type == "MESH"
-        and len(bead_obj.data.vertices) == len(universe.atoms)
-    ):
-        co = np.empty(len(universe.atoms) * 3, dtype=np.float32)
-        bead_obj.data.vertices.foreach_get("co", co)
-        co = co.reshape((-1, 3))
-        return co[ag.indices] / float(coord_scale)
-    return ag.positions.astype(np.float32, copy=True)
+def _get_bead_radii_and_colors(u, ag) -> tuple[np.ndarray, np.ndarray]:
+    """Read current Martini radii (in Angstroms) and RGBA colors for the selected atoms."""
+    n = len(u.atoms)
+    bead_obj = bpy.data.objects.get(SESSION["object_name"])
+
+    if bead_obj is not None and "bead_radius" in bead_obj.data.attributes:
+        all_radii = np.empty(n, dtype=np.float32)
+        bead_obj.data.attributes["bead_radius"].data.foreach_get("value", all_radii)
+        radii_angstrom = all_radii[ag.indices] / float(ANGSTROM_TO_BLENDER)
+    else:
+        radii_angstrom = SESSION["base_radii"][ag.indices] / float(ANGSTROM_TO_BLENDER)
+
+    if bead_obj is not None and "bead_color" in bead_obj.data.attributes:
+        all_colors = np.empty(n * 4, dtype=np.float32)
+        bead_obj.data.attributes["bead_color"].data.foreach_get("color", all_colors)
+        colors = all_colors.reshape((-1, 4))[ag.indices]
+    else:
+        colors = SESSION["base_colors"][ag.indices]
+
+    return radii_angstrom, colors
+
+
+def _assign_vertex_colors(mesh: bpy.types.Mesh, verts_angstrom: np.ndarray, atom_pos_angstrom: np.ndarray, atom_colors: np.ndarray) -> None:
+    """Populate `bead_color` on the isosurface mesh so Martini_Default renders it in Martini colors."""
+    n_verts = len(verts_angstrom)
+    if n_verts == 0:
+        return
+
+    try:
+        from scipy.spatial import cKDTree
+
+        _, nearest = cKDTree(atom_pos_angstrom).query(verts_angstrom, workers=-1)
+        vert_colors = atom_colors[nearest].astype(np.float32)
+    except ImportError:
+        mean_color = np.mean(atom_colors, axis=0).astype(np.float32)
+        vert_colors = np.tile(mean_color, (n_verts, 1))
+
+    attr = mesh.attributes.get("bead_color") or mesh.attributes.new(
+        name="bead_color", type="FLOAT_COLOR", domain="POINT"
+    )
+    attr.data.foreach_set("color", vert_colors.ravel())
 
 
 def create_or_update_isosurface(
@@ -98,7 +125,6 @@ def create_or_update_isosurface(
     voxel_size: float = 1.5,
     probe_radius: float = 0.0,
     smooth_sigma: float = 0.0,
-    force_field: str = "martini3",
 ) -> bpy.types.Object:
     """Create or update a Marching Cubes isosurface object for an MDAnalysis selection."""
     u = SESSION.get("universe")
@@ -109,18 +135,17 @@ def create_or_update_isosurface(
     if len(ag) == 0:
         raise ValueError(f"Selection '{selection}' matched 0 atoms.")
 
-    coord_scale = get_coord_scale()
-    positions_angstrom = _get_selected_positions_angstrom(u, ag, coord_scale)
-    radii_angstrom = get_martini_radii(ag, scale=1.0, force_field=force_field)
+    positions_angstrom = ag.positions.astype(np.float32, copy=True)
+    radii_angstrom, atom_colors = _get_bead_radii_and_colors(u, ag)
 
-    verts, faces = compute_sphere_isosurface(
+    verts_angstrom, faces = compute_sphere_isosurface(
         positions=positions_angstrom,
         radii=radii_angstrom,
         voxel_size=voxel_size,
         probe_radius=probe_radius,
         smooth_sigma=smooth_sigma,
     )
-    verts *= float(coord_scale)
+    verts_blender = verts_angstrom * float(ANGSTROM_TO_BLENDER)
 
     obj = bpy.data.objects.get(name)
     if obj is None or obj.type != "MESH":
@@ -134,8 +159,10 @@ def create_or_update_isosurface(
         mesh = obj.data
         mesh.clear_geometry()
 
-    mesh.from_pydata(verts.tolist(), [], faces.tolist())
+    mesh.from_pydata(verts_blender.tolist(), [], faces.tolist())
+    _assign_vertex_colors(mesh, verts_angstrom, positions_angstrom, atom_colors)
     mesh.update()
+
     if len(mesh.polygons) > 0:
         mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
 
@@ -144,27 +171,26 @@ def create_or_update_isosurface(
     obj["martiniblend_voxel_size"] = float(voxel_size)
     obj["martiniblend_probe_radius"] = float(probe_radius)
     obj["martiniblend_smooth_sigma"] = float(smooth_sigma)
-    obj["martiniblend_force_field"] = force_field
 
     ensure_mesh_slice_modifier(obj)
-    sync_render_and_slice(scene)
+    sync_geometry_nodes(scene)
     return obj
 
 
 def refresh_tracked_isosurfaces(scene: bpy.types.Scene) -> None:
     """Recompute all MartiniBlend isosurfaces for the current trajectory frame."""
+    s = scene.martini_settings
     for obj in list(scene.objects):
         if obj.get("martiniblend_type") != "isosurface":
             continue
         try:
             create_or_update_isosurface(
                 scene=scene,
-                selection=obj.get("martiniblend_selection", scene.martini_settings.iso_selection),
+                selection=obj.get("martiniblend_selection", s.iso_selection),
                 name=obj.name,
-                voxel_size=obj.get("martiniblend_voxel_size", scene.martini_settings.iso_voxel_size),
-                probe_radius=obj.get("martiniblend_probe_radius", scene.martini_settings.iso_probe_radius),
-                smooth_sigma=obj.get("martiniblend_smooth_sigma", scene.martini_settings.iso_smooth_sigma),
-                force_field=obj.get("martiniblend_force_field", scene.martini_settings.force_field),
+                voxel_size=obj.get("martiniblend_voxel_size", s.iso_voxel_size),
+                probe_radius=obj.get("martiniblend_probe_radius", s.iso_probe_radius),
+                smooth_sigma=obj.get("martiniblend_smooth_sigma", s.iso_smooth_sigma),
             )
         except Exception as exc:
-            print(f"[martiniblend] Failed to update isosurface '{obj.name}': {exc}")
+            print(f"[MartiniBlend] Failed to update isosurface '{obj.name}': {exc}")

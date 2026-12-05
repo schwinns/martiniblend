@@ -1,9 +1,13 @@
 # src/martiniblend/engine.py
 from __future__ import annotations
+
 import bpy
 import numpy as np
 import MDAnalysis as mda
+from MDAnalysis.exceptions import NoDataError
+
 from .martini import ANGSTROM_TO_BLENDER, extract_martini_attributes
+from .radii import classify_universe_bead_sizes, radii_from_size_classes
 
 # Module-level session registry (holds live MDAnalysis Universe in Blender's Python process)
 SESSION: dict[str, object] = {
@@ -11,17 +15,56 @@ SESSION: dict[str, object] = {
     "object_name": "MartiniSystem",
     "base_radii": None,
     "base_colors": None,
+    "bead_size_classes": None,
+    "raw_frame_cache": {
+        "universe_id": None,
+        "frame_idx": None,
+        "positions": None,
+        "dimensions": None,
+    },
+    "warned_no_bonds": False,
 }
 
+SLICE_MESH_NG_NAME = "MartiniSliceMesh"
+SLICE_MOD_NAME = "MartiniSlice"
 
-def load_system(topology: str, trajectory: str | None = None, top_itp: str | None = None, step: int = 1):
+
+def load_system(
+    topology: str,
+    trajectory: str | None = None,
+    top_itp: str | None = None,
+    step: int = 1,
+    force_field: str = "martini3",
+):
     """Load a single frame or full trajectory into a Geometry-Nodes-driven Blender object."""
     u = mda.Universe(topology, trajectory) if trajectory else mda.Universe(topology)
     SESSION["universe"] = u
+    SESSION["warned_no_bonds"] = False
 
-    radii, colors, bonds = extract_martini_attributes(u, top_file=top_itp)
+    extracted_radii, colors, bonds = extract_martini_attributes(u, top_file=top_itp)
+
+    # Attach parsed .top/.itp bonds to the Universe so PBC fragment wrap/unwrap works without a .tpr
+    if bonds and (not hasattr(u, "bonds") or len(u.bonds) == 0):
+        try:
+            u.add_TopologyAttr("bonds", bonds)
+        except Exception:
+            pass
+
+    # Compute Martini bead radii (R/S/T) in Blender units for Spheres, Points, and Isosurfaces
+    size_classes = classify_universe_bead_sizes(u, fallback_radii=extracted_radii)
+    radii = radii_from_size_classes(size_classes, scale=ANGSTROM_TO_BLENDER, force_field=force_field)
+    SESSION["bead_size_classes"] = size_classes
     SESSION["base_radii"] = radii
     SESSION["base_colors"] = colors
+
+    # Seed raw coordinate cache for frame 0 so PBC toggles on single-frame systems are reversible
+    ts = u.trajectory.ts
+    SESSION["raw_frame_cache"] = {
+        "universe_id": id(u),
+        "frame_idx": 0,
+        "positions": u.atoms.positions.copy(),
+        "dimensions": ts.dimensions.copy() if ts.dimensions is not None else None,
+    }
 
     # Create Mesh: vertices = CG beads, edges = CG bonds
     mesh = bpy.data.meshes.new("MartiniMesh")
@@ -59,6 +102,21 @@ def _set_point_attr(mesh, name: str, data_type: str, flat_array: np.ndarray):
     attr.data.foreach_set(prop, flat_array)
 
 
+def update_martini_radii(scene):
+    """Recompute base Martini bead radii when the force field changes and refresh all layers."""
+    size_classes = SESSION.get("bead_size_classes")
+    if size_classes is None:
+        return
+    s = getattr(scene, "martini_settings", None)
+    force_field = s.force_field if s is not None else "martini3"
+    SESSION["base_radii"] = radii_from_size_classes(
+        size_classes,
+        scale=ANGSTROM_TO_BLENDER,
+        force_field=force_field,
+    )
+    apply_selection_layers(scene)
+
+
 def apply_selection_layers(scene):
     """Evaluate all interactive MDAnalysis selection layers and push overrides to mesh attributes."""
     u: mda.Universe | None = SESSION.get("universe")
@@ -66,13 +124,14 @@ def apply_selection_layers(scene):
     if u is None or obj is None:
         return
 
+    s = getattr(scene, "martini_settings", None)
     n = len(u.atoms)
     radii = SESSION["base_radii"].copy()
     colors = SESSION["base_colors"].copy()
     visible = np.zeros(n, dtype=bool)
     show_bonds = np.zeros(n, dtype=bool)
 
-    layers = scene.martini_settings.selections
+    layers = s.selections if s is not None else []
     if len(layers) == 0:
         visible[:] = True
         show_bonds[:] = True
@@ -130,22 +189,132 @@ def create_martini_material(name: str, preset: str = "MATTE"):
     return mat
 
 
+def _add_slice_nodes(
+    nodes,
+    links,
+    geo_socket,
+    enabled_socket,
+    normal_socket,
+    distance_socket,
+    thickness_socket,
+    invert_socket,
+    domain: str = "POINT",
+):
+    """Build reusable plane/slab slicing nodes inside a Geometry Nodes tree."""
+    pos = nodes.new("GeometryNodeInputPosition")
+
+    norm = nodes.new("ShaderNodeVectorMath")
+    norm.operation = "NORMALIZE"
+    links.new(normal_socket, norm.inputs[0])
+
+    dot = nodes.new("ShaderNodeVectorMath")
+    dot.operation = "DOT_PRODUCT"
+    links.new(pos.outputs["Position"], dot.inputs[0])
+    links.new(norm.outputs["Vector"], dot.inputs[1])
+
+    # Half-space cut: dot(pos, n) > distance
+    half_gt = nodes.new("FunctionNodeCompare")
+    half_gt.data_type = "FLOAT"
+    half_gt.operation = "GREATER_THAN"
+    links.new(dot.outputs["Value"], half_gt.inputs[0])
+    links.new(distance_socket, half_gt.inputs[1])
+
+    # Slab cut (when thickness > 0): |dot(pos, n) - distance| > thickness / 2
+    sub = nodes.new("ShaderNodeMath")
+    sub.operation = "SUBTRACT"
+    links.new(dot.outputs["Value"], sub.inputs[0])
+    links.new(distance_socket, sub.inputs[1])
+
+    abs_n = nodes.new("ShaderNodeMath")
+    abs_n.operation = "ABSOLUTE"
+    links.new(sub.outputs["Value"], abs_n.inputs[0])
+
+    half_thick = nodes.new("ShaderNodeMath")
+    half_thick.operation = "MULTIPLY"
+    half_thick.inputs[1].default_value = 0.5
+    links.new(thickness_socket, half_thick.inputs[0])
+
+    slab_gt = nodes.new("FunctionNodeCompare")
+    slab_gt.data_type = "FLOAT"
+    slab_gt.operation = "GREATER_THAN"
+    links.new(abs_n.outputs["Value"], slab_gt.inputs[0])
+    links.new(half_thick.outputs["Value"], slab_gt.inputs[1])
+
+    use_slab = nodes.new("FunctionNodeCompare")
+    use_slab.data_type = "FLOAT"
+    use_slab.operation = "GREATER_THAN"
+    use_slab.inputs[1].default_value = 0.0
+    links.new(thickness_socket, use_slab.inputs[0])
+
+    mode_sw = nodes.new("GeometryNodeSwitch")
+    mode_sw.input_type = "BOOLEAN"
+    links.new(use_slab.outputs["Result"], mode_sw.inputs["Switch"])
+    links.new(half_gt.outputs["Result"], mode_sw.inputs["False"])
+    links.new(slab_gt.outputs["Result"], mode_sw.inputs["True"])
+
+    invert_xor = nodes.new("FunctionNodeBooleanMath")
+    invert_xor.operation = "XOR"
+    links.new(mode_sw.outputs["Output"], invert_xor.inputs[0])
+    links.new(invert_socket, invert_xor.inputs[1])
+
+    enabled_and = nodes.new("FunctionNodeBooleanMath")
+    enabled_and.operation = "AND"
+    links.new(invert_xor.outputs["Boolean"], enabled_and.inputs[0])
+    links.new(enabled_socket, enabled_and.inputs[1])
+
+    del_geo = nodes.new("GeometryNodeDeleteGeometry")
+    del_geo.domain = domain
+    del_geo.mode = "ALL"
+    links.new(geo_socket, del_geo.inputs["Geometry"])
+    links.new(enabled_and.outputs["Boolean"], del_geo.inputs["Selection"])
+    return del_geo.outputs["Geometry"]
+
+
 def attach_geometry_nodes(obj, material):
-    """Build procedural bead-instancing and bond-cylinder Geometry Nodes tree (Blender 4.2+ / 5.x)."""
+    """Build procedural Spheres/Bonds, fast Points, and Slicing Geometry Nodes tree (Blender 4.2+ / 5.x)."""
     mod = obj.modifiers.new(name="MartiniViz", type="NODES")
     ng = bpy.data.node_groups.new("MartiniBeadsAndBonds", "GeometryNodeTree")
     mod.node_group = ng
 
     # Define modifier sockets (Blender 4.0+ interface API)
-    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
-    ng.interface.new_socket("Bond Radius", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.006
-    ng.interface.new_socket("Sphere Subdivisions", in_out="INPUT", socket_type="NodeSocketInt").default_value = 3
-    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    iface = ng.interface
+    iface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    iface.new_socket("Bond Radius", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.006
+    s_sub = iface.new_socket("Sphere Subdivisions", in_out="INPUT", socket_type="NodeSocketInt")
+    s_sub.default_value = 3
+    s_sub.min_value = 1
+    s_sub.max_value = 5
+    iface.new_socket("Use Points", in_out="INPUT", socket_type="NodeSocketBool").default_value = False
+    s_pscale = iface.new_socket("Point Size Scale", in_out="INPUT", socket_type="NodeSocketFloat")
+    s_pscale.default_value = 1.0
+    s_pscale.min_value = 0.05
+    iface.new_socket("Slice Enabled", in_out="INPUT", socket_type="NodeSocketBool").default_value = False
+    s_norm = iface.new_socket("Slice Normal", in_out="INPUT", socket_type="NodeSocketVector")
+    s_norm.default_value = (0.0, 0.0, 1.0)
+    iface.new_socket("Slice Distance", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.0
+    s_thick = iface.new_socket("Slice Thickness", in_out="INPUT", socket_type="NodeSocketFloat")
+    s_thick.default_value = 0.0
+    s_thick.min_value = 0.0
+    iface.new_socket("Slice Invert", in_out="INPUT", socket_type="NodeSocketBool").default_value = False
+    iface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
 
     n = ng.nodes
     l = ng.links
     n_in = n.new("NodeGroupInput")
     n_out = n.new("NodeGroupOutput")
+
+    # Stage 0: Plane / Slab Slicing (culls beads + connected bonds before geometry generation)
+    sliced_geo = _add_slice_nodes(
+        n,
+        l,
+        geo_socket=n_in.outputs["Geometry"],
+        enabled_socket=n_in.outputs["Slice Enabled"],
+        normal_socket=n_in.outputs["Slice Normal"],
+        distance_socket=n_in.outputs["Slice Distance"],
+        thickness_socket=n_in.outputs["Slice Thickness"],
+        invert_socket=n_in.outputs["Slice Invert"],
+        domain="POINT",
+    )
 
     # Read Named Attributes
     attr_rad = n.new("GeometryNodeInputNamedAttribute")
@@ -160,14 +329,14 @@ def attach_geometry_nodes(obj, material):
     attr_bond_vis.data_type = "BOOLEAN"
     attr_bond_vis.inputs["Name"].default_value = "bond_visible"
 
-    # --- Branch 1: CG Beads (Instanced Icospheres) ---
+    # --- Mode A: CG Beads (Instanced Icospheres with Martini radii) + CG Bonds ---
     m2p = n.new("GeometryNodeMeshToPoints")
     ico = n.new("GeometryNodeMeshIcoSphere")
     ico.inputs["Radius"].default_value = 1.0
     inst = n.new("GeometryNodeInstanceOnPoints")
     realize = n.new("GeometryNodeRealizeInstances")  # Required so Cycles reads point attributes per vertex
 
-    l.new(n_in.outputs["Geometry"], m2p.inputs["Mesh"])
+    l.new(sliced_geo, m2p.inputs["Mesh"])
     l.new(attr_vis.outputs["Attribute"], m2p.inputs["Selection"])
     l.new(n_in.outputs["Sphere Subdivisions"], ico.inputs["Subdivisions"])
     l.new(m2p.outputs["Points"], inst.inputs["Points"])
@@ -175,50 +344,219 @@ def attach_geometry_nodes(obj, material):
     l.new(attr_rad.outputs["Attribute"], inst.inputs["Scale"])
     l.new(inst.outputs["Instances"], realize.inputs["Geometry"])
 
-    # --- Branch 2: CG Bonds (Edges -> Curve -> Cylinders) ---
     m2c = n.new("GeometryNodeMeshToCurve")
     circle = n.new("GeometryNodeCurvePrimitiveCircle")
     circle.inputs["Resolution"].default_value = 12
     c2m = n.new("GeometryNodeCurveToMesh")
     c2m.inputs["Fill Caps"].default_value = False
 
-    l.new(n_in.outputs["Geometry"], m2c.inputs["Mesh"])
+    l.new(sliced_geo, m2c.inputs["Mesh"])
     l.new(attr_bond_vis.outputs["Attribute"], m2c.inputs["Selection"])
     l.new(n_in.outputs["Bond Radius"], circle.inputs["Radius"])
     l.new(m2c.outputs["Curve"], c2m.inputs["Curve"])
     l.new(circle.outputs["Curve"], c2m.inputs["Profile Curve"])
 
-    # --- Combine, Smooth, and Assign Material ---
     join = n.new("GeometryNodeJoinGeometry")
     smooth = n.new("GeometryNodeSetShadeSmooth")
-    set_mat = n.new("GeometryNodeSetMaterial")
-    set_mat.inputs["Material"].default_value = material
-
     l.new(realize.outputs["Geometry"], join.inputs["Geometry"])
     l.new(c2m.outputs["Mesh"], join.inputs["Geometry"])
     l.new(join.outputs["Geometry"], smooth.inputs["Geometry"])
-    l.new(smooth.outputs["Geometry"], set_mat.inputs["Geometry"])
+
+    # --- Mode B: Fast Native Blender Points (bypasses sphere/bond tessellation) ---
+    pt_rad_mul = n.new("ShaderNodeMath")
+    pt_rad_mul.operation = "MULTIPLY"
+    l.new(attr_rad.outputs["Attribute"], pt_rad_mul.inputs[0])
+    l.new(n_in.outputs["Point Size Scale"], pt_rad_mul.inputs[1])
+
+    m2p_fast = n.new("GeometryNodeMeshToPoints")
+    m2p_fast.mode = "VERTICES"
+    l.new(sliced_geo, m2p_fast.inputs["Mesh"])
+    l.new(attr_vis.outputs["Attribute"], m2p_fast.inputs["Selection"])
+    l.new(pt_rad_mul.outputs["Value"], m2p_fast.inputs["Radius"])
+
+    # --- Switch Mode & Assign Material ---
+    render_sw = n.new("GeometryNodeSwitch")
+    render_sw.input_type = "GEOMETRY"
+    l.new(n_in.outputs["Use Points"], render_sw.inputs["Switch"])
+    l.new(smooth.outputs["Geometry"], render_sw.inputs["False"])
+    l.new(m2p_fast.outputs["Points"], render_sw.inputs["True"])
+
+    set_mat = n.new("GeometryNodeSetMaterial")
+    set_mat.inputs["Material"].default_value = material
+    l.new(render_sw.outputs["Output"], set_mat.inputs["Geometry"])
     l.new(set_mat.outputs["Geometry"], n_out.inputs["Geometry"])
 
 
-def _on_frame_change(scene, depsgraph=None):
-    """Sync MDAnalysis coordinates into Blender vertices whenever the frame changes."""
-    u: mda.Universe | None = SESSION.get("universe")
-    obj = bpy.data.objects.get(SESSION["object_name"])
-    if u is None or obj is None or len(u.trajectory) <= 1:
+def _get_or_create_mesh_slice_group() -> bpy.types.NodeTree:
+    existing = bpy.data.node_groups.get(SLICE_MESH_NG_NAME)
+    if existing is not None:
+        return existing
+
+    ng = bpy.data.node_groups.new(SLICE_MESH_NG_NAME, "GeometryNodeTree")
+    iface = ng.interface
+    iface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    iface.new_socket("Slice Enabled", in_out="INPUT", socket_type="NodeSocketBool").default_value = False
+    s_norm = iface.new_socket("Slice Normal", in_out="INPUT", socket_type="NodeSocketVector")
+    s_norm.default_value = (0.0, 0.0, 1.0)
+    iface.new_socket("Slice Distance", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.0
+    s_thick = iface.new_socket("Slice Thickness", in_out="INPUT", socket_type="NodeSocketFloat")
+    s_thick.default_value = 0.0
+    s_thick.min_value = 0.0
+    iface.new_socket("Slice Invert", in_out="INPUT", socket_type="NodeSocketBool").default_value = False
+    iface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+
+    n = ng.nodes
+    l = ng.links
+    n_in = n.new("NodeGroupInput")
+    n_out = n.new("NodeGroupOutput")
+
+    sliced = _add_slice_nodes(
+        n,
+        l,
+        geo_socket=n_in.outputs["Geometry"],
+        enabled_socket=n_in.outputs["Slice Enabled"],
+        normal_socket=n_in.outputs["Slice Normal"],
+        distance_socket=n_in.outputs["Slice Distance"],
+        thickness_socket=n_in.outputs["Slice Thickness"],
+        invert_socket=n_in.outputs["Slice Invert"],
+        domain="FACE",
+    )
+    l.new(sliced, n_out.inputs["Geometry"])
+    return ng
+
+
+def ensure_mesh_slice_modifier(obj: bpy.types.Object) -> bpy.types.NodesModifier:
+    """Attach the face-slicing modifier to an isosurface mesh."""
+    mod = obj.modifiers.get(SLICE_MOD_NAME)
+    if mod is None:
+        mod = obj.modifiers.new(name=SLICE_MOD_NAME, type="NODES")
+    mod.node_group = _get_or_create_mesh_slice_group()
+    return mod
+
+
+def get_gn_socket_id(mod: bpy.types.NodesModifier, socket_name: str) -> str | None:
+    """Return the internal Blender socket identifier for a named Geometry Nodes input."""
+    if mod is None or mod.node_group is None:
+        return None
+    for item in mod.node_group.interface.items_tree:
+        if getattr(item, "in_out", None) == "INPUT" and item.name == socket_name:
+            return item.identifier
+    return None
+
+
+def _set_gn_input(mod: bpy.types.NodesModifier, socket_name: str, value) -> None:
+    ident = get_gn_socket_id(mod, socket_name)
+    if ident is not None:
+        mod[ident] = value
+
+
+def _apply_slice_inputs(mod: bpy.types.NodesModifier, s) -> None:
+    _set_gn_input(mod, "Slice Enabled", bool(s.slice_enabled))
+    _set_gn_input(mod, "Slice Normal", tuple(s.slice_normal))
+    _set_gn_input(mod, "Slice Distance", float(s.slice_distance) * ANGSTROM_TO_BLENDER)
+    _set_gn_input(mod, "Slice Thickness", float(s.slice_thickness) * ANGSTROM_TO_BLENDER)
+    _set_gn_input(mod, "Slice Invert", bool(s.slice_invert))
+
+
+def sync_geometry_nodes(scene: bpy.types.Scene) -> None:
+    """Push render mode (Spheres vs Points) and slicing settings to MartiniViz and all isosurfaces."""
+    s = getattr(scene, "martini_settings", None)
+    if s is None:
         return
 
-    step = max(1, scene.martini_settings.traj_step)
-    traj_idx = min((scene.frame_current - 1) * step, len(u.trajectory) - 1)
-    u.trajectory[traj_idx]
+    bead_obj = bpy.data.objects.get(SESSION["object_name"])
+    if bead_obj is not None and "MartiniViz" in bead_obj.modifiers:
+        mod = bead_obj.modifiers["MartiniViz"]
+        _set_gn_input(mod, "Use Points", s.render_mode == "POINTS")
+        _set_gn_input(mod, "Point Size Scale", float(s.points_radius_scale))
+        _apply_slice_inputs(mod, s)
+        bead_obj.update_tag()
+
+    for obj in scene.objects:
+        if obj.get("martiniblend_type") == "isosurface":
+            mod = ensure_mesh_slice_modifier(obj)
+            _apply_slice_inputs(mod, s)
+            obj.update_tag()
+
+    if bpy.context.view_layer is not None:
+        bpy.context.view_layer.update()
+
+
+def _load_raw_frame(u: mda.Universe, traj_idx: int) -> tuple[np.ndarray, np.ndarray | None]:
+    """Read and cache raw trajectory coordinates so per-frame PBC edits are non-destructive."""
+    cache = SESSION["raw_frame_cache"]
+    clamped = max(0, min(int(traj_idx), len(u.trajectory) - 1))
+    ts = u.trajectory[clamped]
+
+    if (
+        cache["universe_id"] != id(u)
+        or cache["frame_idx"] != clamped
+        or cache["positions"] is None
+    ):
+        cache["universe_id"] = id(u)
+        cache["frame_idx"] = clamped
+        cache["positions"] = u.atoms.positions.copy()
+        cache["dimensions"] = ts.dimensions.copy() if ts.dimensions is not None else None
+
+    raw_pos = cache["positions"].copy()
+    dims = cache["dimensions"].copy() if cache["dimensions"] is not None else None
+    return raw_pos, dims
+
+
+def update_frame_coordinates(scene: bpy.types.Scene, force_isosurfaces: bool = False) -> None:
+    """Sync trajectory frame + optional per-frame PBC wrap/unwrap into Blender vertices."""
+    u: mda.Universe | None = SESSION.get("universe")
+    obj = bpy.data.objects.get(SESSION["object_name"])
+    if u is None or obj is None:
+        return
+
+    s = getattr(scene, "martini_settings", None)
+    step = max(1, s.traj_step) if s is not None else 1
+    traj_idx = min(max(0, (scene.frame_current - scene.frame_start) * step), len(u.trajectory) - 1)
+
+    raw_pos, dims = _load_raw_frame(u, traj_idx)
+    u.atoms.positions = raw_pos
+
+    pbc_mode = s.pbc_mode if s is not None else "NONE"
+    pbc_compound = s.pbc_compound if s is not None else "fragments"
+    has_box = dims is not None and np.all(dims[:3] > 0.0)
+
+    if has_box and pbc_mode == "WRAP":
+        try:
+            u.atoms.wrap(compound=pbc_compound, box=dims, inplace=True)
+        except NoDataError:
+            u.atoms.wrap(compound="residues", box=dims, inplace=True)
+    elif has_box and pbc_mode == "UNWRAP":
+        try:
+            u.atoms.unwrap(compound=pbc_compound, reference="cog", inplace=True)
+        except NoDataError:
+            if not SESSION.get("warned_no_bonds", False):
+                print(
+                    "[MartiniBlend] PBC Unwrap skipped: topology has no bonds "
+                    "(load a .tpr or pass --top to enable fragment unwrapping)."
+                )
+                SESSION["warned_no_bonds"] = True
 
     coords = (u.atoms.positions * ANGSTROM_TO_BLENDER).astype(np.float32)
     obj.data.vertices.foreach_set("co", coords.ravel())
     obj.data.update()
 
     # Re-evaluate dynamic selections (e.g. "around 8 protein") if enabled
-    if any(s.updating for s in scene.martini_settings.selections):
+    if s is not None and any(layer.updating for layer in s.selections):
         apply_selection_layers(scene)
+
+    if s is not None and (force_isosurfaces or s.iso_update_per_frame):
+        from .isosurface import refresh_tracked_isosurfaces
+
+        refresh_tracked_isosurfaces(scene)
+
+
+def _on_frame_change(scene, depsgraph=None):
+    """Sync MDAnalysis coordinates (and PBC/isosurfaces) whenever the frame changes."""
+    u: mda.Universe | None = SESSION.get("universe")
+    if u is None or len(u.trajectory) <= 1:
+        return
+    update_frame_coordinates(scene)
 
 
 def _register_frame_handler():

@@ -2,10 +2,13 @@
 import argparse
 import sys
 import bpy
-from martiniblend.engine import SESSION, apply_selection_layers, load_system
+from martiniblend.engine import (
+    apply_selection_layers,
+    load_system,
+    sync_geometry_nodes,
+    update_frame_coordinates,
+)
 from martiniblend.isosurface import create_or_update_isosurface
-from martiniblend.pbc import apply_pbc_to_current_frame
-from martiniblend.render_modes import detect_coordinate_transform, sync_render_and_slice
 from martiniblend.scene import configure_cycles, setup_studio_scene
 from martiniblend.ui import register
 
@@ -30,11 +33,14 @@ def main():
     args = parser.parse_args(argv)
 
     register()
-    obj = load_system(args.topology, args.trajectory, args.top_itp, step=args.step)
+    obj = load_system(
+        args.topology,
+        args.trajectory,
+        args.top_itp,
+        step=args.step,
+        force_field=args.force_field,
+    )
     setup_studio_scene(obj)
-
-    # Record the coordinate scale & origin offset used by load_system()
-    detect_coordinate_transform(obj, SESSION.get("universe"))
 
     scene = bpy.context.scene
     s = scene.martini_settings
@@ -54,9 +60,10 @@ def main():
     layer.query = args.select
     apply_selection_layers(scene)
 
-    # Apply initial PBC mode and attach slice / points modifiers
-    apply_pbc_to_current_frame(scene)
-    sync_render_and_slice(scene)
+    # Apply initial PBC mode and sync render mode / slicing sockets
+    if s.pbc_mode != "NONE":
+        update_frame_coordinates(scene)
+    sync_geometry_nodes(scene)
 
     if args.isosurface:
         create_or_update_isosurface(
@@ -64,7 +71,6 @@ def main():
             selection=args.isosurface,
             name="MartiniIsosurface",
             voxel_size=args.iso_voxel_size,
-            force_field=args.force_field,
         )
 
     configure_cycles(scene, samples=args.samples, output_path=args.output)
