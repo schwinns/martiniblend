@@ -11,6 +11,8 @@ dependencies = [
     "MDAnalysis>=2.7",
     "numpy>=1.26",
     "vermouth>=0.10",
+    "scikit-image",
+    "scipy"
 ]
 
 [project.scripts]
