@@ -16,9 +16,29 @@ from .engine import (
 from .isosurface import create_or_update_isosurface
 from .scene import configure_cycles, frame_object
 
+_SYNCING_CENTER = False
+
 
 def _update_layers(self, context):
     apply_selection_layers(context.scene)
+    if getattr(self, "center", False):
+        update_frame_coordinates(context.scene, force_isosurfaces=True)
+
+
+def _update_center_selection(self, context):
+    global _SYNCING_CENTER
+    if _SYNCING_CENTER:
+        return
+    _SYNCING_CENTER = True
+    try:
+        s = context.scene.martini_settings
+        if self.center:
+            for item in s.selections:
+                if item != self and item.center:
+                    item.center = False
+        update_frame_coordinates(context.scene, force_isosurfaces=True)
+    finally:
+        _SYNCING_CENTER = False
 
 
 def _update_force_field(self, context):
@@ -49,7 +69,7 @@ def _update_slice_plane(self, context):
 
 
 def _update_pbc(self, context):
-    update_frame_coordinates(context.scene)
+    update_frame_coordinates(context.scene, force_isosurfaces=True)
 
 
 class MartiniSelectionItem(bpy.types.PropertyGroup):
@@ -57,6 +77,12 @@ class MartiniSelectionItem(bpy.types.PropertyGroup):
     query: StringProperty(name="MDAnalysis Query", default="not resname W", update=_update_layers)
     enabled: BoolProperty(name="Visible", default=True, update=_update_layers)
     updating: BoolProperty(name="Update Every Frame", default=False)
+    center: BoolProperty(
+        name="Center on Selection",
+        description="Center the simulation on the Blender origin (0, 0, 0) using this selection",
+        default=False,
+        update=_update_center_selection,
+    )
     override_color: BoolProperty(name="Custom Color", default=False, update=_update_layers)
     color: FloatVectorProperty(
         name="Color", subtype="COLOR", size=4,
@@ -241,9 +267,12 @@ class MARTINI_OT_RemoveSelection(bpy.types.Operator):
     def execute(self, context):
         s = context.scene.martini_settings
         if s.selections:
+            was_centered = s.selections[s.active_index].center
             s.selections.remove(s.active_index)
             s.active_index = max(0, s.active_index - 1)
             apply_selection_layers(context.scene)
+            if was_centered:
+                update_frame_coordinates(context.scene, force_isosurfaces=True)
         return {"FINISHED"}
 
 
@@ -337,6 +366,7 @@ class MARTINI_PT_MainPanel(bpy.types.Panel):
             sub.prop(item, "radius_scale")
             sub.prop(item, "show_bonds")
             sub.prop(item, "updating")
+            sub.prop(item, "center")
             r2 = sub.row()
             r2.prop(item, "override_color")
             if item.override_color:

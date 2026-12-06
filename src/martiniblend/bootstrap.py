@@ -9,7 +9,7 @@ from martiniblend.engine import (
     update_frame_coordinates,
 )
 from martiniblend.isosurface import create_or_update_isosurface
-from martiniblend.scene import configure_cycles, setup_studio_scene
+from martiniblend.scene import configure_cycles, frame_object, setup_studio_scene
 from martiniblend.ui import register
 
 
@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--trajectory", default=None)
     parser.add_argument("--top", dest="top_itp", default=None)
     parser.add_argument("--select", default="not resname W")
+    parser.add_argument("--center", default=None, help="Optional MDAnalysis selection to center at the origin")
     parser.add_argument("--step", type=int, default=1)
     parser.add_argument("--samples", type=int, default=128)
     parser.add_argument("--output", default="//martini_render.png")
@@ -58,11 +59,24 @@ def main():
     layer = s.selections.add()
     layer.name = "Initial"
     layer.query = args.select
+
+    if args.center:
+        if args.center.strip() == args.select.strip():
+            layer.center = True
+        else:
+            center_layer = s.selections.add()
+            center_layer.name = "Center"
+            center_layer.query = args.center
+            center_layer.center = True
+
     apply_selection_layers(scene)
 
-    # Apply initial PBC mode and sync render mode / slicing sockets
-    if s.pbc_mode != "NONE":
+    # Apply initial PBC mode and/or selection centering, then re-frame camera if coordinates shifted
+    if s.pbc_mode != "NONE" or args.center:
         update_frame_coordinates(scene)
+        if scene.camera:
+            frame_object(scene.camera, obj)
+
     sync_geometry_nodes(scene)
 
     if args.isosurface:

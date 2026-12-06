@@ -29,6 +29,38 @@ SLICE_MESH_NG_NAME = "MartiniSliceMesh"
 SLICE_MOD_NAME = "MartiniSlice"
 
 
+def _box_center_from_dimensions(dims: np.ndarray) -> np.ndarray:
+    """Compute the center of a periodic unit cell (orthorhombic or triclinic) in Angstroms."""
+    try:
+        from MDAnalysis.lib.mdamath import triclinic_vectors
+
+        vecs = triclinic_vectors(dims)
+        return (0.5 * np.sum(vecs, axis=0)).astype(np.float32)
+    except Exception:
+        return (np.asarray(dims[:3], dtype=np.float32) * 0.5)
+
+
+def _get_center_atomgroup(u: mda.Universe, scene: bpy.types.Scene | None) -> tuple[mda.AtomGroup, bool]:
+    """Return (atom_group, is_custom_selection) to center at the Blender origin."""
+    s = getattr(scene, "martini_settings", None) if scene is not None else None
+    if s is not None:
+        for layer in s.selections:
+            if getattr(layer, "center", False) and layer.query.strip():
+                try:
+                    ag = u.select_atoms(layer.query)
+                except Exception as exc:
+                    print(f"[MartiniBlend] Invalid center selection '{layer.query}': {exc}")
+                    break
+                if len(ag) > 0:
+                    return ag, True
+                print(
+                    f"[MartiniBlend] Center selection '{layer.query}' matched 0 atoms; "
+                    "falling back to full system center."
+                )
+                break
+    return u.atoms, False
+
+
 def load_system(
     topology: str,
     trajectory: str | None = None,
@@ -57,7 +89,7 @@ def load_system(
     SESSION["base_radii"] = radii
     SESSION["base_colors"] = colors
 
-    # Seed raw coordinate cache for frame 0 so PBC toggles on single-frame systems are reversible
+    # Seed raw coordinate cache for frame 0 BEFORE centering so PBC/centering toggles are reversible
     ts = u.trajectory.ts
     SESSION["raw_frame_cache"] = {
         "universe_id": id(u),
@@ -65,6 +97,10 @@ def load_system(
         "positions": u.atoms.positions.copy(),
         "dimensions": ts.dimensions.copy() if ts.dimensions is not None else None,
     }
+
+    # Center initial frame on the Blender origin (0, 0, 0)
+    if len(u.atoms) > 0:
+        u.atoms.positions = u.atoms.positions - u.atoms.positions.mean(axis=0)
 
     # Create Mesh: vertices = CG beads, edges = CG bonds
     mesh = bpy.data.meshes.new("MartiniMesh")
@@ -504,7 +540,7 @@ def _load_raw_frame(u: mda.Universe, traj_idx: int) -> tuple[np.ndarray, np.ndar
 
 
 def update_frame_coordinates(scene: bpy.types.Scene, force_isosurfaces: bool = False) -> None:
-    """Sync trajectory frame + optional per-frame PBC wrap/unwrap into Blender vertices."""
+    """Sync trajectory frame, optional per-frame PBC wrap/unwrap, and origin centering into Blender vertices."""
     u: mda.Universe | None = SESSION.get("universe")
     obj = bpy.data.objects.get(SESSION["object_name"])
     if u is None or obj is None:
@@ -520,8 +556,18 @@ def update_frame_coordinates(scene: bpy.types.Scene, force_isosurfaces: bool = F
     pbc_mode = s.pbc_mode if s is not None else "NONE"
     pbc_compound = s.pbc_compound if s is not None else "fragments"
     has_box = dims is not None and np.all(dims[:3] > 0.0)
+    center_ag, is_custom_center = _get_center_atomgroup(u, scene)
 
     if has_box and pbc_mode == "WRAP":
+        if is_custom_center:
+            # Make molecules whole before computing selection COG, then shift to box center before wrapping
+            try:
+                u.atoms.unwrap(compound=pbc_compound, reference="cog", inplace=True)
+            except NoDataError:
+                pass
+            box_center = _box_center_from_dimensions(dims)
+            sel_cog = center_ag.positions.mean(axis=0)
+            u.atoms.positions += box_center - sel_cog
         try:
             u.atoms.wrap(compound=pbc_compound, box=dims, inplace=True)
         except NoDataError:
@@ -536,6 +582,11 @@ def update_frame_coordinates(scene: bpy.types.Scene, force_isosurfaces: bool = F
                     "(load a .tpr or pass --top to enable fragment unwrapping)."
                 )
                 SESSION["warned_no_bonds"] = True
+
+    # Center on the chosen selection (or full system by default) at the Blender origin (0, 0, 0)
+    if len(center_ag) > 0:
+        center = center_ag.positions.mean(axis=0)
+        u.atoms.positions -= center
 
     coords = (u.atoms.positions * ANGSTROM_TO_BLENDER).astype(np.float32)
     obj.data.vertices.foreach_set("co", coords.ravel())
@@ -552,7 +603,7 @@ def update_frame_coordinates(scene: bpy.types.Scene, force_isosurfaces: bool = F
 
 
 def _on_frame_change(scene, depsgraph=None):
-    """Sync MDAnalysis coordinates (and PBC/isosurfaces) whenever the frame changes."""
+    """Sync MDAnalysis coordinates (and PBC/centering/isosurfaces) whenever the frame changes."""
     u: mda.Universe | None = SESSION.get("universe")
     if u is None or len(u.trajectory) <= 1:
         return
